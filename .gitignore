@@ -1,0 +1,5 @@
+dist/
+outputs/
+data/
+.env*
+license.env

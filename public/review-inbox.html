@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#eff4fc">
+  <title>授权消息 · License 申请中心</title>
+  <link rel="stylesheet" href="/review-inbox.css">
+  <script type="module" src="/review-inbox.mjs"></script>
+</head>
+<body>
+  <div class="inbox">
+    <header class="inbox-header">
+      <div class="app-title">
+        <span class="app-mark" aria-hidden="true">授</span>
+        <div><h1>授权消息</h1><p id="inbox-subtitle">License 申请中心</p></div>
+      </div>
+      <span id="account" class="account" hidden></span>
+    </header>
+    <main>
+      <nav class="inbox-views" aria-label="消息视角" hidden>
+        <a href="/review-inbox?view=applicant" data-view="applicant">申请人消息</a>
+        <a href="/review-inbox?view=reviewer" data-view="reviewer">授权人消息</a>
+        <a href="/review-inbox?view=backup" data-view="backup" hidden>备选授权人</a>
+      </nav>
+      <div class="feed-heading"><h2 id="feed-title">申请消息</h2><span id="connection">正在连接</span></div>
+      <p id="message-status" class="sr-only" role="status"></p>
+      <section id="feed" aria-label="授权申请消息"><p class="empty">正在加载申请消息…</p></section>
+    </main>
+    <nav class="inbox-nav" aria-label="授权中心快捷入口" hidden>
+      <a href="/" data-section="home" hidden>返回工作台</a>
+      <a href="/?view=applicant#/authorization/records" data-section="records">申请记录</a>
+      <a href="/?view=applicant#/authorization/reminders" data-section="reminders">到期提醒</a>
+    </nav>
+  </div>
+</body>
+</html>

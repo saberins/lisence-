@@ -1,0 +1,35 @@
+{
+  "schema": "2.0",
+  "header": {
+    "template": "blue",
+    "title": {"tag": "plain_text", "content": "${title}"}
+  },
+  "body": {
+    "elements": [
+      {"tag": "div", "text": {"tag": "plain_text", "content": "申请人：${applicant}"}},
+      {"tag": "div", "text": {"tag": "plain_text", "content": "项目名称：${project}"}},
+      {"tag": "div", "text": {"tag": "plain_text", "content": "申请产品：${products}"}},
+      {"tag": "div", "text": {"tag": "plain_text", "content": "${timeLabel}：${time}"}},
+      {"tag": "div", "text": {"tag": "plain_text", "content": "申请编号：${code}"}},
+      {
+        "tag": "button",
+        "text": {"tag": "plain_text", "content": "查看申请"},
+        "type": "primary",
+        "behaviors": [{"type": "open_url", "default_url": "${detailUrl}"}]
+      },
+      {"tag": "hr"},
+      {
+        "tag": "button",
+        "text": {"tag": "plain_text", "content": "申请记录"},
+        "type": "default",
+        "behaviors": [{"type": "open_url", "default_url": "${recordsUrl}"}]
+      },
+      {
+        "tag": "button",
+        "text": {"tag": "plain_text", "content": "到期提醒"},
+        "type": "default",
+        "behaviors": [{"type": "open_url", "default_url": "${remindersUrl}"}]
+      }
+    ]
+  }
+}
