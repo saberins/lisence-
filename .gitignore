@@ -1,5 +1,2 @@
-dist/
-outputs/
-data/
-.env*
-license.env
+.env
+node_modules/
