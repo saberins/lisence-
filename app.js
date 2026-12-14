@@ -1,15 +1,15 @@
 'use strict';
 
-const { USERS, PRIMARY_APPROVER, PRODUCTS, today, dateOffset, applicationTerm,
-  warningDate, makeCode, licenseText, licenseFileName } = window.LicenseDomain;
+const { USERS, PRIMARY_APPROVER, BACKUP_CANDIDATES, HUNDRED_YEAR_TERM, PRODUCTS, today, dateOffset, applicationTerm,
+  makeCode, licenseText, licenseFileName } = window.LicenseDomain;
 const STATE_KEY = 'license-prototype-fresh-v1';
+const BACKUP_SETTING_KEY = 'license-prototype-backup-selection-v1';
 const RECORDS_PER_PAGE = 8;
 const serverMode = location.protocol === 'http:' || location.protocol === 'https:';
 
 const main = document.querySelector('#main-content');
 const role = document.querySelector('#role');
 const navigation = document.querySelector('#navigation');
-const breadcrumb = document.querySelector('#breadcrumb');
 const toast = document.querySelector('#toast');
 let currentUser = serverMode ? null : 'lin';
 let searchQuery = '';
@@ -19,9 +19,13 @@ let submittedThrough = '';
 let recordPage = 1;
 let toastTimer;
 let workbenchRequest = 0;
+let workbenchPending = false;
+let recordsRevision = 0;
 let notificationRequest = 0;
 let notifications = [];
 let notificationState = 'loading';
+let localBackups = [];
+const approvalsInFlight = new Set();
 
 function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>"']/g, (character) => ({
@@ -110,6 +114,19 @@ let records = serverMode ? [] : loadRecords();
 function saveRecords(nextRecords) {
   storage?.setItem(STATE_KEY, JSON.stringify(nextRecords));
   records = nextRecords;
+  recordsRevision++;
+}
+
+function localBackupSelection() {
+  if (!storage) return localBackups;
+  const value = storage.getItem(BACKUP_SETTING_KEY);
+  if (BACKUP_CANDIDATES.includes(value)) return [value];
+  try {
+    const saved = JSON.parse(value);
+    return Array.isArray(saved) ? [...new Set(saved.filter((id) => BACKUP_CANDIDATES.includes(id)))] : [];
+  } catch {
+    return [];
+  }
 }
 
 function showToast(message) {
@@ -138,39 +155,52 @@ async function requestApi(path, body) {
   return response;
 }
 
-async function refreshWorkbench() {
+async function refreshWorkbench({ quiet = false } = {}) {
+  if (quiet && (workbenchPending || !document.querySelector('#record-results') || document.querySelector('#reject-dialog[open]'))) return;
   const request = ++workbenchRequest;
+  const revision = recordsRevision;
+  workbenchPending = true;
   try {
     const response = await requestApi('/workbench');
     const data = await response.json();
     if (request !== workbenchRequest) return;
+    if (currentUser === data.user && quiet) {
+      if (revision === recordsRevision && !document.querySelector('#reject-dialog[open]')
+          && JSON.stringify(records) !== JSON.stringify(data.records)) {
+        records = data.records;
+        refreshVisibleResults();
+      }
+      return;
+    }
     if (currentUser !== data.user) {
       notificationRequest++;
       notifications = [];
       notificationState = 'loading';
       resetRecordFilters();
     }
+    if (currentUser !== data.user || revision === recordsRevision) records = data.records;
     currentUser = data.user;
-    records = data.records;
     render();
     if (currentUser) refreshNotifications();
   } catch {
-    if (request !== workbenchRequest) return;
+    if (request !== workbenchRequest || quiet) return;
     if (currentUser) showToast('暂时无法刷新，请检查测试服务后重试。');
     else renderLogin('暂时无法连接测试服务。');
+  } finally {
+    if (request === workbenchRequest) workbenchPending = false;
   }
 }
 
 function renderLogin(message = '') {
+  navigation.hidden = true;
   navigation.innerHTML = '';
-  breadcrumb.textContent = '测试账号登录';
   main.innerHTML = `
     <section class="panel section-pad login-panel" aria-labelledby="login-title">
       <header class="page-heading"><h1 id="login-title">登录设备授权工作台</h1><p>请选择测试身份并输入对应的测试密码。</p></header>
       <form class="login-form" id="login-form">
         <label class="field" for="login-account">测试账号
           <select class="control" id="login-account" name="account">
-            ${['lin', PRIMARY_APPROVER].map((key) => `<option value="${key}">${USERS[key].name} · ${USERS[key].role}</option>`).join('')}
+            ${['lin', PRIMARY_APPROVER, ...BACKUP_CANDIDATES].map((key) => `<option value="${key}">${USERS[key].name} · ${USERS[key].role}</option>`).join('')}
           </select>
         </label>
         <label class="field" for="login-password">测试密码
@@ -200,13 +230,15 @@ function renderLogin(message = '') {
 }
 
 function route() {
-  const [page, previousKey = ''] = location.hash.slice(1).split('/');
-  if (page === 'warnings') return { page, id: '' };
+  const [page, key = ''] = location.hash.slice(1).split('/');
   if (serverMode && page === 'messages') return { page, id: '' };
-  if (page === 'apply' || page === 'request') {
-    const id = normalizeRecordKey(previousKey);
-    if (id !== previousKey) history.replaceState(null, '', `#${page}/${id}`);
-    return { page, id };
+  if (page === 'backup-approver') return { page, id: '' };
+  if (page === 'apply') {
+    if (key) history.replaceState(null, '', '#apply');
+    return { page, id: '' };
+  }
+  if (page === 'home' || page === 'request') {
+    return { page: 'home', id: normalizeRecordKey(key) };
   }
   return { page: 'home', id: '' };
 }
@@ -221,25 +253,23 @@ function go(page, id = '') {
 }
 
 function canView(record) {
-  return currentUser === record.applicant || currentUser === PRIMARY_APPROVER || currentUser === record.primary;
+  return currentUser === record.applicant || currentUser === PRIMARY_APPROVER || assignedToCurrentUser(record);
+}
+
+function assignedToCurrentUser(record) {
+  return currentUser === record.primary || backupApproversFor(record).includes(currentUser);
+}
+
+function backupApproversFor(record) {
+  return record.backups ?? (record.backup ? [record.backup] : []);
 }
 
 function canReview(record) {
-  return record.status === 'pending' && currentUser === record.primary;
+  return record.status === 'pending' && assignedToCurrentUser(record);
 }
 
 function canDownload(record) {
   return currentUser === record.applicant && record.status === 'issued';
-}
-
-function hasWarning(record, currentDate = today()) {
-  return record.status === 'issued' && record.expiry && currentDate >= warningDate(record.expiry) &&
-    !records.some((other) => other.replaces === record.id && other.status === 'issued');
-}
-
-function visibleWarnings(currentDate) {
-  return records.filter((record) =>
-    (record.applicant === currentUser || currentUser === PRIMARY_APPROVER) && hasWarning(record, currentDate));
 }
 
 function statusBadge(status) {
@@ -248,37 +278,47 @@ function statusBadge(status) {
   return '<span class="status status-pending">待审核</span>';
 }
 
-function authorizationDaysText(days) {
-  return days ? `${days} 天` : '永久';
+function authorizationDaysText(record) {
+  if (record.term === HUNDRED_YEAR_TERM) return '100 年';
+  return record.days ? `${record.days} 天` : '永久';
 }
 
-function pageHeader(title, description = '', badge = '') {
+function pageHeader(title, description = '') {
   return `
     <header class="page-heading">
       <a class="button button-text back-link" href="#home">返回首页</a>
-      <div class="heading-line"><h1>${escapeHtml(title)}</h1>${badge}</div>
+      <h1>${escapeHtml(title)}</h1>
       ${description ? `<p>${escapeHtml(description)}</p>` : ''}
     </header>`;
 }
 
 function drawNavigation(page) {
+  navigation.hidden = false;
   navigation.innerHTML = `
-    <a class="nav-link" href="#home"${page === 'home' || page === 'request' ? ' aria-current="page"' : ''}>
-      <span class="nav-icon icon-grid" aria-hidden="true"></span>授权首页
-    </a>
-    ${currentUser === 'lin' ? `
-      <a class="nav-link" href="#apply"${page === 'apply' ? ' aria-current="page"' : ''}>
-        <span class="nav-icon icon-add" aria-hidden="true"></span>新建申请
-      </a>` : ''}
-    <a class="nav-link" href="#warnings"${page === 'warnings' ? ' aria-current="page"' : ''}>
-      <span class="nav-icon icon-warning" aria-hidden="true">!</span>到期预警
-    </a>
-    ${serverMode ? `
-      <a class="nav-link" href="#messages"${page === 'messages' ? ' aria-current="page"' : ''}>
-        <span class="nav-icon icon-message" aria-hidden="true"></span>消息卡片<span class="notification-count" id="notification-count" hidden></span>
-      </a>` : ''}`;
-  const pageName = { home: '首页', apply: '申请页', request: '申请详情', warnings: '到期预警', messages: '消息卡片' }[page];
-  breadcrumb.innerHTML = `<a href="#home">工作台</a><span class="crumb-separator" aria-hidden="true">/</span><span aria-current="location">${pageName}</span>`;
+    <details class="module-menu">
+      <summary class="module-trigger">
+        授权中心
+        ${serverMode ? '<span class="notification-count" id="notification-count" aria-hidden="true" hidden></span>' : ''}
+        <span class="module-chevron" aria-hidden="true"></span>
+      </summary>
+      <ul class="module-links">
+        <li><a class="nav-link" href="#home"${page === 'home' ? ' aria-current="page"' : ''}>
+          <span class="nav-icon icon-grid" aria-hidden="true"></span>授权首页
+        </a></li>
+        ${currentUser === 'lin' ? `
+          <li><a class="nav-link" href="#apply"${page === 'apply' ? ' aria-current="page"' : ''}>
+            <span class="nav-icon icon-add" aria-hidden="true"></span>新建申请
+          </a></li>` : ''}
+        ${currentUser === PRIMARY_APPROVER ? `
+          <li><a class="nav-link" href="#backup-approver"${page === 'backup-approver' ? ' aria-current="page"' : ''}>
+            <span class="nav-icon icon-backup" aria-hidden="true"></span>添加审批人
+          </a></li>` : ''}
+        ${serverMode ? `
+          <li><a class="nav-link" href="#messages"${page === 'messages' ? ' aria-current="page"' : ''}>
+            <span class="nav-icon icon-message" aria-hidden="true"></span>消息卡片
+          </a></li>` : ''}
+      </ul>
+    </details>`;
   document.querySelector('#current-avatar').textContent = USERS[currentUser].name[0];
   updateNotificationCount();
 }
@@ -289,7 +329,9 @@ function updateNotificationCount() {
   const unread = notifications.filter((notice) => !notice.read).length;
   badge.hidden = !unread;
   badge.textContent = unread > 99 ? '99+' : String(unread);
-  badge.setAttribute('aria-label', `${unread} 条未读`);
+  const trigger = badge.closest('summary');
+  if (unread) trigger.setAttribute('aria-label', `授权中心，${unread} 条未读消息`);
+  else trigger.removeAttribute('aria-label');
 }
 
 async function refreshNotifications() {
@@ -326,9 +368,12 @@ function updateNotificationList() {
   } else {
     list.innerHTML = notifications.map((notice) => {
       const { header, body } = notice.card;
-      const [intro, details, button] = body.elements;
+      const [details, button] = body.elements;
       const link = new URL(button.behaviors[0].default_url);
-      const tone = { blue: 'review', green: 'issued', orange: 'expiry', red: 'rejected' }[header.template];
+      const internal = link.origin === location.origin;
+      const opensApproval = link.origin === 'https://applink.feishu.cn' && link.pathname === '/client/mini_program/open';
+      const href = internal ? link.hash : link.href;
+      const tone = { blue: 'review', green: 'issued', red: 'rejected' }[header.template];
       return `
         <li class="panel notification-card ${tone}">
           <div class="notification-header">
@@ -336,7 +381,6 @@ function updateNotificationList() {
             ${notice.read ? '' : '<span class="notification-unread">未读</span>'}
           </div>
           <div class="notification-content">
-            <p class="panel-note">${escapeHtml(intro.text.content)}</p>
             <dl class="notification-details">
               ${details.text.content.split('\n').map((line) => {
                 const separator = line.indexOf('　');
@@ -344,8 +388,7 @@ function updateNotificationList() {
               }).join('')}
             </dl>
             <div class="notification-footer">
-              <span class="panel-note">${escapeHtml(notice.created)}</span>
-              ${link.origin === location.origin ? `<a class="button button-primary" href="${escapeHtml(link.hash)}" data-notification-id="${escapeHtml(notice.id)}">${escapeHtml(button.text.content)}</a>` : ''}
+              ${internal || opensApproval ? `<a class="button button-primary" href="${escapeHtml(href)}" data-notification-id="${escapeHtml(notice.id)}">${escapeHtml(button.text.content)}</a>` : ''}
             </div>
           </div>
         </li>`;
@@ -356,7 +399,7 @@ function updateNotificationList() {
 function renderNotifications() {
   main.innerHTML = `
     <header class="page-heading notification-heading">
-      <div><h1>消息卡片</h1><p>查看分派给你的申请、发放结果和到期提醒。</p></div>
+      <div><h1>消息卡片</h1><p>查看新申请提醒和授权发放通知。</p></div>
       <button class="button button-secondary" id="refresh-notifications" type="button">刷新消息</button>
     </header>
     <ul id="notification-list" class="notification-list" aria-label="设备授权消息"></ul>`;
@@ -364,61 +407,62 @@ function renderNotifications() {
   updateNotificationList();
 }
 
-function drawWarningSummary(count) {
-  return `
-    <a class="alert" href="#warnings">
-      <div class="alert-content">
-        <span class="alert-mark" aria-hidden="true">!</span>
-        <span class="alert-text">有 <strong>${count} 项设备授权</strong>即将到期或已过期</span>
-      </div>
-      <span class="alert-action">查看预警<span aria-hidden="true"> ›</span></span>
-    </a>`;
-}
-
-function renderWarnings() {
-  const currentDate = today();
-  const warnings = visibleWarnings(currentDate).sort((first, second) => first.expiry.localeCompare(second.expiry));
-  main.innerHTML = `
-    ${pageHeader('到期预警')}
-    ${warnings.length ? `<ul class="panel warning-list" aria-label="设备授权到期预警">
-      ${warnings.map((record) => {
-        const expired = record.expiry < currentDate;
-        const id = escapeHtml(record.id);
-        return `
-          <li class="warning-item">
-            <div class="warning-device">
-              <h2 class="panel-title">${escapeHtml(record.device)}</h2>
-              <p class="panel-note">${escapeHtml(record.products.join('、'))}</p>
-            </div>
-            <div class="warning-deadline">
-              <span class="status ${expired ? 'status-expired' : 'status-expiring'}">${expired ? '已过期' : '即将到期'}</span>
-              <span class="panel-note">到期日 <time datetime="${escapeHtml(record.expiry)}">${escapeHtml(record.expiry)}</time></span>
-            </div>
-            <div class="warning-actions">
-              <a class="button button-text" href="#request/${id}">查看详情<span class="sr-only"> ${escapeHtml(record.device)}</span></a>
-              ${currentUser === record.applicant ? `<a class="button button-text" href="#apply/${id}">重新申请<span class="sr-only"> ${escapeHtml(record.device)}</span></a>` : ''}
-            </div>
-          </li>`;
-      }).join('')}
-    </ul>` : '<p class="panel section-pad panel-note">暂无即将到期或已过期的设备授权。</p>'}`;
-}
-
-function drawRecordRow(record) {
+function drawRecordCard(record) {
   const id = escapeHtml(record.id);
+  const device = escapeHtml(record.device);
+  const isApproving = approvalsInFlight.has(record.id);
+  const disabled = isApproving ? ' disabled' : '';
+  const hasFixedDays = record.term !== HUNDRED_YEAR_TERM && Boolean(record.days);
+  const backupNames = backupApproversFor(record).map((id) => USERS[id]?.name || id).join('、');
+  const downloadable = canDownload(record);
+  const actions = canReview(record) ? `
+    <button class="button button-primary" type="button" data-approve="${id}"${disabled}>${isApproving ? '正在发放' : '批准授权'}</button>
+    <button class="button button-danger" type="button" data-reject="${id}" aria-haspopup="dialog"${disabled}>驳回申请</button>`
+    : downloadable ? `<button class="button button-primary" type="button" data-download="${id}">下载文件</button>` : '';
+
   return `
-    <tr>
-      <td class="record-device"><span class="device-name">${escapeHtml(record.device)}</span></td>
-      <td data-label="申请人">${escapeHtml(USERS[record.applicant].name)}</td>
-      <td data-label="授权状态">${statusBadge(record.status)}</td>
-      <td data-label="提交时间" class="record-submitted"><time datetime="${escapeHtml(record.created.replace(' ', 'T'))}">${escapeHtml(record.created)}</time></td>
-      <td data-label="授权天数">${escapeHtml(authorizationDaysText(record.days))}</td>
-      <td class="record-actions">
-        <div class="row-actions">
-          ${canDownload(record) ? `<button class="button button-text" type="button" data-download="${id}">下载文件</button>` : ''}
-          <a class="button button-text" href="#request/${id}">查看详情<span class="sr-only"> ${escapeHtml(record.device)}</span></a>
+    <li class="record-card${downloadable ? ' record-card-with-download' : ''}" id="record-${id}" aria-labelledby="site-label-${id} site-${id}" tabindex="-1">
+      <header class="record-card-header">
+        <div class="record-site">
+          <span class="record-site-label" id="site-label-${id}">现场</span>
+          <h3 id="site-${id}">${device}</h3>
         </div>
-      </td>
-    </tr>`;
+        ${statusBadge(record.status)}
+      </header>
+      <dl class="record-fields">
+        ${recordField('申请人', USERS[record.applicant].name)}
+        <div><dt>提交时间</dt><dd><time datetime="${escapeHtml(record.created.replace(' ', 'T'))}">${escapeHtml(record.created)}</time></dd></div>
+        <div><dt>授权天数</dt><dd>
+          ${escapeHtml(authorizationDaysText(record))}${hasFixedDays ? '<span class="record-term-type">固定天数</span>' : ''}
+          ${record.status === 'issued' && record.expiry
+            ? `<span class="record-expiry">预计到期日 <time datetime="${escapeHtml(record.expiry)}">${escapeHtml(record.expiry)}</time></span>`
+            : ''}
+        </dd></div>
+        ${recordField('ProcessorID', record.processor)}
+        ${recordField('SerialNumber', record.serial)}
+        ${recordField('UUID', record.uuid)}
+        ${backupNames ? recordField('已添加的审批人', backupNames) : ''}
+        ${record.approvedBy ? recordField('批准人', USERS[record.approvedBy]?.name || record.approvedBy) : ''}
+        ${record.rejectedBy ? recordField('驳回人', USERS[record.rejectedBy]?.name || record.rejectedBy) : ''}
+        ${recordField('申请说明', record.note || '未填写', true)}
+        ${record.status === 'rejected' ? recordField('驳回理由', record.rejectionReason, true) : ''}
+      </dl>
+      ${actions ? `<footer class="record-card-actions">${actions}</footer>` : ''}
+    </li>`;
+}
+
+function recordField(label, value, fullWidth = false) {
+  return `
+    <div${fullWidth ? ' class="record-note"' : ''}>
+      <dt>${label}</dt><dd>${escapeHtml(value || '—')}</dd>
+    </div>`;
+}
+
+function focusRecord(id) {
+  const card = document.getElementById(`record-${id}`);
+  if (!card) return false;
+  card.focus();
+  return true;
 }
 
 function resetRecordFilters() {
@@ -429,7 +473,7 @@ function resetRecordFilters() {
   recordPage = 1;
 }
 
-function updateResults({ resetPage = false } = {}) {
+function updateResults({ resetPage = false, targetId = '' } = {}) {
   const query = searchQuery.trim().toLowerCase();
   const invalidRange = Boolean(submittedFrom && submittedThrough && submittedFrom > submittedThrough);
   const filtered = records.filter((record) => {
@@ -441,12 +485,15 @@ function updateResults({ resetPage = false } = {}) {
         .some((value) => value.toLowerCase().includes(query));
   });
   const pageCount = Math.max(1, Math.ceil(filtered.length / RECORDS_PER_PAGE));
+  const targetIndex = targetId ? filtered.findIndex((record) => record.id === targetId) : -1;
+  if (targetIndex !== -1) recordPage = Math.floor(targetIndex / RECORDS_PER_PAGE) + 1;
   recordPage = resetPage ? 1 : Math.min(Math.max(1, recordPage), pageCount);
   const offset = (recordPage - 1) * RECORDS_PER_PAGE;
   const pageRecords = filtered.slice(offset, offset + RECORDS_PER_PAGE);
-  document.querySelector('#record-results').innerHTML = pageRecords.length
-    ? pageRecords.map(drawRecordRow).join('')
-    : `<tr><td colspan="6" class="empty">${invalidRange ? '请先调整提交日期范围' : '没有符合条件的申请记录'}</td></tr>`;
+  document.querySelector('#record-results').innerHTML = pageRecords.map(drawRecordCard).join('');
+  const empty = document.querySelector('#record-empty');
+  empty.hidden = Boolean(pageRecords.length);
+  empty.textContent = invalidRange ? '请先调整提交日期范围' : '没有符合条件的申请记录';
   document.querySelector('#record-count').textContent = filtered.length
     ? `显示第 ${offset + 1}–${offset + pageRecords.length} 条，共 ${filtered.length} 条记录`
     : '共 0 条记录';
@@ -458,42 +505,29 @@ function updateResults({ resetPage = false } = {}) {
   document.querySelector('#submitted-through').setAttribute('aria-invalid', String(invalidRange));
   document.querySelector('#submitted-error').hidden = !invalidRange;
   document.querySelector('#clear-submitted').disabled = !submittedFrom && !submittedThrough;
-  for (const stat of document.querySelectorAll('[data-filter]')) {
-    stat.setAttribute('aria-pressed', String(stat.dataset.filter === statusFilter));
+}
+
+function refreshVisibleResults() {
+  if (!document.querySelector('#record-results') || document.querySelector('#reject-dialog[open]')) return;
+  const activeCard = document.activeElement?.closest('.record-card');
+  updateResults();
+  if (activeCard) {
+    const focusTarget = document.getElementById(activeCard.id) ?? document.querySelector('#records-title');
+    focusTarget.focus({ preventScroll: true });
   }
 }
 
-function renderHome() {
+function renderHome(targetId) {
   const applicant = currentUser === 'lin';
-  const visible = records.filter(canView);
-  const stats = [
-    ['all', '申请总数', visible.length],
-    ['pending', '待审核', visible.filter((record) => record.status === 'pending').length],
-    ['issued', '已发放', visible.filter((record) => record.status === 'issued').length],
-  ];
-  const warningCount = visibleWarnings(today()).length;
+  if (targetId) resetRecordFilters();
 
   main.innerHTML = `
-    <section class="hero" aria-labelledby="home-title">
-      <div>
-        <h1 id="home-title">设备授权工作台</h1>
-        <p>${applicant ? '提交设备授权申请、查看审核进度并下载已发放的文件。' : '查看授权申请与当前状态，处理分派给你的待审核记录。'}</p>
-      </div>
-      ${applicant
-        ? '<a class="button button-white" href="#apply"><span class="plus" aria-hidden="true">+</span> 新建申请</a>'
-        : '<button class="button button-white" type="button" id="show-pending">查看待审核</button>'}
-    </section>
-    <section class="stats" aria-label="按状态筛选申请">
-      ${stats.map(([key, label, count]) => `
-        <button class="stat" type="button" data-filter="${key}" aria-pressed="false">
-          <span class="stat-icon stat-${key}" aria-hidden="true"></span>
-          <span><span class="stat-label">${label}</span><strong>${count}</strong></span>
-        </button>`).join('')}
-    </section>
-    ${warningCount ? drawWarningSummary(warningCount) : ''}
-    <section class="panel" aria-labelledby="records-title">
+    <section class="panel records-panel" aria-labelledby="records-title">
       <div class="panel-top">
-        <h2 class="panel-title" id="records-title" tabindex="-1">申请记录</h2>
+        <h1 class="panel-title" id="records-title" tabindex="-1">申请记录</h1>
+        ${applicant
+          ? '<a class="button button-primary new-application" href="#apply"><span class="plus" aria-hidden="true">+</span> 新建申请</a>'
+          : '<button class="button button-secondary" type="button" id="show-pending">查看待审核</button>'}
       </div>
       <div class="record-tools">
         <div class="date-filter" role="group" aria-label="按提交日期筛选">
@@ -506,21 +540,16 @@ function renderHome() {
           <button class="button button-text" id="clear-submitted" type="button">清除日期</button>
         </div>
         <div class="filters">
-          <div class="search"><input id="search" class="control" type="search" aria-label="搜索申请" placeholder="搜索现场名称或申请人" value="${escapeHtml(searchQuery)}"></div>
+          <div class="search"><input id="search" class="control" type="search" aria-label="搜索申请" placeholder="搜索现场或申请人" value="${escapeHtml(searchQuery)}"></div>
           <select id="status-filter" class="control" aria-label="授权状态筛选">
             <option value="all">全部状态</option><option value="pending">待审核</option><option value="issued">已发放</option><option value="rejected">已驳回</option>
           </select>
-          ${serverMode ? '<button class="button button-secondary" id="refresh-records" type="button">刷新记录</button>' : ''}
         </div>
         <p id="submitted-error" class="date-filter-error" role="status" hidden>结束日期应等于或晚于开始日期。</p>
       </div>
-      <div class="table-wrap">
-        <table class="records" aria-labelledby="records-title">
-          <thead><tr><th scope="col">现场名称</th><th scope="col">申请人</th><th scope="col">授权状态</th><th scope="col">提交时间</th><th scope="col">授权天数</th><th scope="col" class="row-op-heading">操作</th></tr></thead>
-          <tbody id="record-results"></tbody>
-        </table>
-      </div>
-      <div class="table-foot">
+      <ul class="record-list" id="record-results" aria-labelledby="records-title"></ul>
+      <p class="record-empty" id="record-empty" hidden></p>
+      <div class="record-footer">
         <p id="record-count" aria-live="polite"></p>
         <nav class="record-pagination" id="record-pagination" aria-label="申请记录分页" hidden>
           <button class="button button-secondary" id="record-prev" data-page-step="-1" type="button" aria-controls="record-results">上一页</button>
@@ -528,7 +557,8 @@ function renderHome() {
           <button class="button button-secondary" id="record-next" data-page-step="1" type="button" aria-controls="record-results">下一页</button>
         </nav>
       </div>
-    </section>`;
+    </section>
+    ${applicant ? '' : rejectionDialog()}`;
 
   document.querySelector('#search').addEventListener('input', (event) => {
     searchQuery = event.target.value;
@@ -553,7 +583,6 @@ function renderHome() {
     applyDates();
     startField.focus();
   });
-  document.querySelector('#refresh-records')?.addEventListener('click', refreshWorkbench);
   document.querySelector('#show-pending')?.addEventListener('click', () => {
     statusFilter = 'pending';
     updateResults({ resetPage: true });
@@ -572,42 +601,182 @@ function renderHome() {
       pager.querySelector('button:not(:disabled)')?.focus();
     }
   });
-  updateResults();
+  if (!applicant) connectReviewActions();
+  updateResults({ targetId });
+  if (targetId) {
+    history.replaceState(null, '', '#home');
+    if (!focusRecord(targetId)) showToast('申请记录不存在，或当前账号没有查看权限。');
+  }
 }
 
-function textField({ name, label, value = '', placeholder = '', readonly = false, autocomplete = true }) {
+function textField({ name, label, placeholder = '', autocomplete = true }) {
   return `
     <label class="field" for="${name}">
-      <span>${label}${readonly ? '' : ' <span class="required" aria-hidden="true">*</span>'}</span>
+      <span>${label} <span class="required" aria-hidden="true">*</span></span>
       <input class="control" id="${name}" name="${name}" type="text" maxlength="100"
-        value="${escapeHtml(value)}" placeholder="${escapeHtml(placeholder)}" ${readonly ? 'readonly' : 'required'}${autocomplete ? '' : ' autocomplete="off"'}>
+        placeholder="${escapeHtml(placeholder)}" required${autocomplete ? '' : ' autocomplete="off"'}>
     </label>`;
 }
 
-function renderApply(renewalId) {
-  const original = records.find((record) => record.id === renewalId);
-  if (currentUser !== 'lin' || (renewalId && (!original || !hasWarning(original) || original.applicant !== currentUser))) {
+function renderBackupSettings() {
+  if (currentUser !== PRIMARY_APPROVER) {
+    renderUnavailable('只有主审批人可以添加审批人。');
+    return;
+  }
+
+  main.innerHTML = `
+    <div class="application-page">
+      ${pageHeader('添加审批人', '保存后，新申请会发给主审批人及你添加的审批人，任一人均可审批。')}
+      <form class="panel section-pad form-layout" id="backup-form">
+        <fieldset class="fieldset backup-selection" id="backup-selection" disabled>
+          <legend>选择审批人</legend>
+          <div class="backup-options" id="backup-options">
+            <p class="panel-note">正在读取名单…</p>
+          </div>
+          <button class="button button-secondary add-backup" id="add-backup" type="button">
+            <span class="plus" aria-hidden="true">+</span> 添加审批人
+          </button>
+        </fieldset>
+        <template id="backup-option-template">
+          <div class="backup-option">
+            <label class="field"><span></span><select class="control" name="backupApprovers"></select></label>
+            <button class="button button-text" data-remove-backup type="button">移除</button>
+          </div>
+        </template>
+        <p class="form-error" id="backup-error" role="alert" hidden></p>
+        <div class="form-actions">
+          <button class="button button-secondary" id="retry-backup" type="button" hidden>重新读取</button>
+          <button class="button button-primary" id="save-backup" type="submit" disabled>保存设置</button>
+        </div>
+      </form>
+    </div>`;
+
+  const form = document.querySelector('#backup-form');
+  const selection = form.querySelector('#backup-selection');
+  const options = form.querySelector('#backup-options');
+  const template = form.querySelector('#backup-option-template');
+  const add = form.querySelector('#add-backup');
+  const save = form.querySelector('#save-backup');
+  const retry = form.querySelector('#retry-backup');
+  const errorText = form.querySelector('#backup-error');
+  let candidates = [];
+
+  function showError(message) {
+    errorText.textContent = message;
+    errorText.hidden = false;
+  }
+
+  function createOption(value = '') {
+    const row = template.content.firstElementChild.cloneNode(true);
+    const select = row.querySelector('select');
+    select.add(new Option('无', ''));
+    for (const { id, name } of candidates) select.add(new Option(name, id));
+    select.value = value;
+    return row;
+  }
+
+  function updateOptions() {
+    const selects = [...options.querySelectorAll('select')];
+    const chosen = new Set(selects.map((select) => select.value));
+    selects.forEach((select, index) => {
+      const label = `审批人 ${index + 1}`;
+      select.parentElement.querySelector('span').textContent = label;
+      const remove = select.closest('.backup-option').querySelector('[data-remove-backup]');
+      remove.hidden = selects.length === 1;
+      remove.setAttribute('aria-label', `移除${label}`);
+      for (const option of select.options) {
+        option.disabled = Boolean(option.value && option.value !== select.value && chosen.has(option.value));
+      }
+    });
+    add.disabled = selects.length >= candidates.length;
+  }
+
+  function showOptions(values) {
+    options.replaceChildren(...(values.length ? values : ['']).map(createOption));
+    updateOptions();
+  }
+
+  async function loadSettings() {
+    errorText.hidden = true;
+    retry.hidden = true;
+    try {
+      const data = serverMode ? await (await requestApi('/backup-approver')).json() : {
+        backupApprovers: localBackupSelection(),
+        candidates: BACKUP_CANDIDATES.map((id) => ({ id, name: USERS[id].name })),
+      };
+      candidates = data.candidates;
+      showOptions(data.backupApprovers);
+      selection.disabled = false;
+      save.disabled = false;
+    } catch (error) {
+      options.textContent = '';
+      showError(serverMode ? error.message : '暂时无法读取审批人设置，请重试。');
+      retry.hidden = false;
+    }
+  }
+
+  retry.addEventListener('click', loadSettings);
+  add.addEventListener('click', () => {
+    const row = createOption();
+    options.append(row);
+    updateOptions();
+    row.querySelector('select').focus();
+  });
+  options.addEventListener('change', () => {
+    errorText.hidden = true;
+    updateOptions();
+  });
+  options.addEventListener('click', (event) => {
+    const remove = event.target.closest('[data-remove-backup]');
+    if (!remove) return;
+    remove.closest('.backup-option').remove();
+    updateOptions();
+    options.querySelector('select')?.focus();
+  });
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (save.disabled) return;
+    const backupApprovers = new FormData(form).getAll('backupApprovers').filter(Boolean);
+    save.disabled = true;
+    selection.disabled = true;
+    errorText.hidden = true;
+    try {
+      if (serverMode) await requestApi('/backup-approver', { backupApprovers });
+      else {
+        storage?.setItem(BACKUP_SETTING_KEY, JSON.stringify(backupApprovers));
+        localBackups = backupApprovers;
+      }
+      showOptions(backupApprovers);
+      if (form.isConnected) showToast('审批人设置已保存');
+    } catch (error) {
+      showError(serverMode ? error.message : '暂时无法保存审批人设置，请重试。');
+    } finally {
+      selection.disabled = false;
+      save.disabled = false;
+    }
+  });
+  loadSettings();
+}
+
+function renderApply() {
+  if (currentUser !== 'lin') {
     renderUnavailable('当前账号没有权限打开这个申请表。');
     return;
   }
-  const person = USERS[currentUser];
   main.innerHTML = `
-    ${pageHeader(original ? '重新申请设备授权' : '新建授权申请', original ? '已带入原授权的设备标识和产品，请手动填写现场名称。' : '填写现场名称、设备标识和授权期限，选择本次申请的授权人。')}
-    <form class="form-layout" id="request-form">
-      <div class="form-main">
-        <section class="panel section-pad form-section" aria-labelledby="person-title">
-          <h2 class="panel-title" id="person-title">申请人信息</h2>
-          <div class="fields">
-            ${textField({ name: 'applicant', label: '申请人姓名', value: person.name, readonly: true })}
-          </div>
-        </section>
+    <div class="application-page">
+      ${pageHeader('新建授权申请', '填写设备标识、现场和授权期限。')}
+      <form class="form-layout" id="request-form">
         <section class="panel section-pad form-section" aria-labelledby="device-title">
-          <h2 class="panel-title" id="device-title">设备信息</h2>
+          <div class="form-section-heading">
+            <h2 class="panel-title" id="device-title">设备信息</h2>
+            <button class="button button-text" id="fill-example" type="button">填入示例数据</button>
+          </div>
           <div class="fields">
-            ${textField({ name: 'device', label: '现场名称', placeholder: '请手动输入现场名称', autocomplete: false })}
-            ${textField({ name: 'processor', label: 'ProcessorID', value: original?.processor, placeholder: '输入处理器 ID' })}
-            ${textField({ name: 'serial', label: 'SerialNumber', value: original?.serial, placeholder: '输入 BIOS 序列号' })}
-            ${textField({ name: 'uuid', label: 'UUID', value: original?.uuid, placeholder: '输入设备 UUID' })}
+            ${textField({ name: 'processor', label: 'ProcessorID', placeholder: '输入处理器 ID' })}
+            ${textField({ name: 'serial', label: 'SerialNumber', placeholder: '输入 BIOS 序列号' })}
+            ${textField({ name: 'uuid', label: 'UUID', placeholder: '输入设备 UUID' })}
+            ${textField({ name: 'device', label: '现场', placeholder: '请手动输入现场', autocomplete: false })}
           </div>
         </section>
         <section class="panel section-pad form-section" aria-labelledby="term-title">
@@ -617,114 +786,66 @@ function renderApply(renewalId) {
               <legend>期限类型</legend>
               <div class="choices">
                 <label class="choice"><input type="radio" name="term" value="fixed" checked>固定天数</label>
-                <label class="choice"><input type="radio" name="term" value="permanent">永久</label>
+                <label class="choice"><input type="radio" name="term" value="${HUNDRED_YEAR_TERM}">100 年</label>
               </div>
             </fieldset>
             <label class="field fixed-term" for="days">
               <span>授权天数 <span class="required" aria-hidden="true">*</span></span>
-              <input class="control" id="days" name="days" type="number" min="1" step="1" value="${original?.days ?? 30}" required>
+              <input class="control" id="days" name="days" type="number" min="1" step="1" value="30" required>
               <small>提交当天计为第 1 天。</small>
             </label>
           </div>
         </section>
-        <section class="panel section-pad form-section" aria-labelledby="scope-title">
-          <h2 class="panel-title" id="scope-title">授权范围</h2>
-          <div class="fields">
-            <label class="field" for="primary">
-              <span>主授权人 <span class="required" aria-hidden="true">*</span></span>
-              <select class="control" id="primary" name="primary" required>
-                <option value="">请选择主授权人</option>
-                <option value="${PRIMARY_APPROVER}"${original?.primary === PRIMARY_APPROVER ? ' selected' : ''}>${USERS[PRIMARY_APPROVER].name}</option>
-              </select>
-            </label>
-            <fieldset class="fieldset field-full" aria-describedby="products-hint">
-              <legend>申请产品 <span class="required" aria-hidden="true">*</span></legend>
-              <div class="choices">${PRODUCTS.map((product) => `
-                <label class="choice"><input type="checkbox" name="products" value="${product}"${original?.products.includes(product) ? ' checked' : ''}>${product}</label>`).join('')}</div>
-              <p class="field-hint" id="products-hint">至少选择一项，多个产品随同一张申请提交。</p>
-            </fieldset>
-            <label class="field field-full" for="note"><span>申请说明（选填）</span><textarea class="control" id="note" name="note" maxlength="500" rows="3" placeholder="填写本次申请的用途或备注"></textarea></label>
-          </div>
+        <section class="panel section-pad form-section" aria-labelledby="note-title">
+          <h2 class="panel-title" id="note-title"><label for="note">申请说明（选填）</label></h2>
+          <textarea class="control" id="note" name="note" maxlength="500" rows="3" placeholder="填写本次申请的用途或备注"></textarea>
         </section>
         <p class="form-error" id="form-error" role="alert" hidden></p>
         <div class="form-actions">
           <a class="button button-secondary" href="#home">取消</a>
           <button class="button button-primary" id="submit-application" type="submit">提交申请</button>
         </div>
-      </div>
-      <aside class="panel section-pad form-sidebar" aria-labelledby="summary-title">
-        <h2 class="panel-title" id="summary-title">申请摘要</h2>
-        <dl class="summary-list">
-          <div><dt>主授权人</dt><dd id="summary-primary">未选择</dd></div>
-          <div><dt>所选产品</dt><dd id="summary-products">未选择</dd></div>
-          <div><dt>授权期限</dt><dd id="summary-term">待填写</dd></div>
-        </dl>
-        <p class="panel-note divider">${serverMode ? '请使用虚构设备信息。提交后，授权人可以用自己的测试账号查看并批准。' : '请使用虚构设备信息。提交后可切换到已选的授权人体验审批。'}</p>
-        <button class="button button-text" id="fill-example" type="button">填入示例数据</button>
-      </aside>
-    </form>`;
-  connectForm(original);
+      </form>
+    </div>`;
+  connectForm();
 }
 
-function connectForm(original) {
+function connectForm() {
   const form = document.querySelector('#request-form');
   const fields = form.elements;
   const errorText = document.querySelector('#form-error');
 
-  function selectedProducts() {
-    return new FormData(form).getAll('products');
+  function syncTerm() {
+    const hundredYears = fields.term.value === HUNDRED_YEAR_TERM;
+    fields.days.disabled = hundredYears;
+    fields.days.closest('.fixed-term').hidden = hundredYears;
   }
 
-  function syncSummary() {
-    const permanent = fields.term.value === 'permanent';
-    fields.days.disabled = permanent;
-    fields.days.closest('.fixed-term').hidden = permanent;
-    document.querySelector('#summary-primary').textContent = USERS[fields.primary.value]?.name || '未选择';
-    document.querySelector('#summary-products').textContent = selectedProducts().join('、') || '未选择';
-    document.querySelector('#summary-term').textContent = permanent
-      ? '永久' : fields.days.validity.valid ? `${fields.days.valueAsNumber} 天` : '待填写';
-  }
-
-  function syncForm() {
+  form.addEventListener('input', (event) => {
     errorText.hidden = true;
-    syncSummary();
-  }
-
-  form.addEventListener('input', syncForm);
-  form.addEventListener('change', syncForm);
+    if (event.target.name === 'term') syncTerm();
+  });
   document.querySelector('#fill-example').addEventListener('click', () => {
     fields.processor.value ||= 'DEMO-CPU-005';
     fields.serial.value ||= 'DEMO-BIOS-005';
     fields.uuid.value ||= 'f41e5548-153d-4531-a2fe-000000000005';
-    fields.primary.value ||= PRIMARY_APPROVER;
-    if (!selectedProducts().length) {
-      form.querySelector(`input[value="${PRODUCTS[0]}"]`).checked = true;
-      form.querySelector(`input[value="${PRODUCTS[2]}"]`).checked = true;
-    }
     fields.note.value ||= '用于试点设备的授权流程演示。';
     errorText.hidden = true;
-    syncSummary();
-    showToast(fields.device.value.trim() ? '已补填示例数据' : '已补填示例数据，请手动输入现场名称');
+    showToast(fields.device.value.trim() ? '已补填示例数据' : '已补填示例数据，请手动输入现场');
   });
 
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
-    const products = selectedProducts();
     const device = fields.device.value.trim();
     const processor = fields.processor.value.trim();
     const serial = fields.serial.value.trim();
     const uuid = fields.uuid.value.trim();
-    if (!products.length || !device || !processor || !serial || !uuid) {
-      errorText.textContent = !products.length ? '请至少选择一个申请产品。' : '请填写现场名称和三项设备标识。';
+    if (!device || !processor || !serial || !uuid) {
+      errorText.textContent = '请填写现场和三项设备标识。';
       errorText.hidden = false;
       return;
     }
     const transcribed = Object.fromEntries(new FormData(form));
-    if (transcribed.primary !== PRIMARY_APPROVER) {
-      errorText.textContent = '请选择名单中的授权人。';
-      errorText.hidden = false;
-      return;
-    }
     const term = applicationTerm(transcribed.term, transcribed.days);
     if (!term) {
       errorText.textContent = '请填写有效的授权天数。';
@@ -737,22 +858,22 @@ function connectForm(original) {
     try {
       let record;
       if (serverMode) {
-        const response = await requestApi('/requests', { ...transcribed, products, replaces: original?.id || '' });
+        const response = await requestApi('/requests', transcribed);
         ({ record } = await response.json());
-        records = [record, ...records];
+        saveRecords([record, ...records]);
       } else {
         record = {
           id: createRecordKey(), applicant: currentUser, device, processor, serial, uuid,
           code: makeCode(processor, serial, uuid),
-          primary: transcribed.primary, products, status: 'pending',
+          primary: PRIMARY_APPROVER, backups: localBackupSelection(), products: [], status: 'pending',
           ...term, note: transcribed.note.trim(),
-          created: timeStamp(), issuedAt: '', approvedBy: '', replaces: original?.id || '',
+          created: timeStamp(), issuedAt: '', approvedBy: '', replaces: '',
         };
         saveRecords([record, ...records]);
       }
       resetRecordFilters();
-      go('request', record.id);
-      showToast('申请已提交，等待授权人审核');
+      go('home', record.id);
+      showToast('申请已提交，等待审批人审核');
     } catch (error) {
       button.disabled = false;
       errorText.textContent = serverMode ? `${error.message} 已填写内容仍保留。` : '浏览器暂时无法保存，请重试。已填写内容仍保留。';
@@ -760,139 +881,104 @@ function connectForm(original) {
     }
   });
 
-  syncSummary();
+  syncTerm();
 }
 
 function timeStamp() {
   return `${today()} ${new Date().toTimeString().slice(0, 5)}`;
 }
 
-function detailField(label, value, className = '') {
-  return `<div${className ? ` class="${className}"` : ''}><dt>${label}</dt><dd${className ? ' class="note-text"' : ''}>${escapeHtml(value || '—')}</dd></div>`;
+function rejectionDialog() {
+  return `
+    <dialog class="review-dialog" id="reject-dialog" aria-labelledby="reject-title" aria-describedby="reject-target">
+      <h2 class="panel-title" id="reject-title">驳回申请</h2>
+      <p class="panel-note" id="reject-target"></p>
+      <form id="reject-form">
+        <label class="field" for="reject-reason">
+          <span>驳回理由 <span class="required" aria-hidden="true">*</span></span>
+          <textarea class="control" id="reject-reason" name="reason" maxlength="500" required autofocus rows="4" placeholder="说明需要申请人补充或修改的内容"></textarea>
+        </label>
+        <p class="form-error" id="reject-error" role="alert" hidden></p>
+        <div class="form-actions">
+          <button class="button button-secondary" id="cancel-reject" type="button">取消</button>
+          <button class="button button-danger" id="submit-reject" type="submit">确认驳回</button>
+        </div>
+      </form>
+    </dialog>`;
 }
 
-function renderRequest(id) {
+async function approveRecord(button) {
+  const id = button.dataset.approve;
   const record = records.find((item) => item.id === id);
-  if (!record || !canView(record)) {
-    renderUnavailable('申请记录不存在，或当前账号没有查看权限。');
-    return;
-  }
-  const owner = currentUser === record.applicant;
-  const pending = record.status === 'pending';
-  const issued = record.status === 'issued';
-  const rejected = record.status === 'rejected';
-  const canDecide = canReview(record);
-  const previous = records.find((item) => item.id === record.replaces);
-  main.innerHTML = `
-    ${pageHeader('申请详情', `提交于 ${record.created}`, statusBadge(record.status))}
-    <div class="detail-grid">
-      <div class="detail-main">
-        <section class="panel section-pad detail-section" aria-labelledby="requester-title">
-          <h2 class="panel-title" id="requester-title">申请信息</h2>
-          <dl class="details">
-            ${detailField('申请人姓名', USERS[record.applicant].name)}
-            ${detailField('申请产品', record.products.join('、'))}
-            ${detailField('授权天数', authorizationDaysText(record.days))}
-            ${previous ? detailField('关联原授权', `${previous.device} · ${authorizationDaysText(previous.days)}`, 'field-full') : ''}
-            ${detailField('申请说明', record.note || '未填写', 'field-full')}
-          </dl>
-        </section>
-        <section class="panel section-pad detail-section" aria-labelledby="hardware-title">
-          <h2 class="panel-title" id="hardware-title">设备信息</h2>
-          <dl class="details">
-            ${detailField('现场名称', record.device)}
-            ${detailField('ProcessorID', record.processor)}
-            ${detailField('SerialNumber', record.serial)}
-            ${detailField('UUID', record.uuid)}
-          </dl>
-        </section>
-      </div>
-      <aside class="detail-side" aria-labelledby="delivery-title">
-        <section class="panel section-pad">
-          <h2 class="panel-title" id="delivery-title">审批与交付</h2>
-          <dl class="summary-list">
-            ${detailField('主授权人', USERS[record.primary].name)}
-            ${issued ? detailField('批准人', USERS[record.approvedBy]?.name) + detailField('发放时间', record.issuedAt) : ''}
-            ${rejected ? detailField('驳回人', USERS[record.rejectedBy]?.name) + detailField('驳回时间', record.rejectedAt) + detailField('驳回理由', record.rejectionReason, 'field-full') : ''}
-          </dl>
-          ${rejected ? '' : `<div class="detail-notice divider">
-            ${canDecide ? `<div class="review-actions">
-              <button class="button button-primary" id="approve" type="button">批准授权</button>
-              <button class="button button-danger" id="reject" type="button" aria-haspopup="dialog">驳回申请</button>
-            </div>` : ''}
-            ${pending && owner ? `<p class="panel-note">${serverMode ? '申请已提交，等待授权人审核。' : `申请已提交。切换到${escapeHtml(USERS[record.primary].name)}即可体验审核。`}</p>` : ''}
-            ${serverMode && pending && owner ? '<button class="button button-secondary" id="refresh-request" type="button">刷新审核状态</button>' : ''}
-            ${pending && !owner && !canDecide ? '<p class="panel-note">请由本单的授权人审核。</p>' : ''}
-            ${canDownload(record) ? `<p class="panel-note">已生成演示授权文件（TXT）。</p><button class="button button-primary" type="button" data-download="${escapeHtml(record.id)}">下载文件</button>` : ''}
-            ${issued && !owner ? '<p class="panel-note">文件已发放，申请人可以下载。</p>' : ''}
-          </div>`}
-        </section>
-      </aside>
-    </div>
-    ${canDecide ? `
-      <dialog class="review-dialog" id="reject-dialog" aria-labelledby="reject-title" aria-describedby="reject-target">
-        <h2 class="panel-title" id="reject-title">驳回申请</h2>
-        <p class="panel-note" id="reject-target">${escapeHtml(record.device)}</p>
-        <form id="reject-form">
-          <label class="field" for="reject-reason">
-            <span>驳回理由 <span class="required" aria-hidden="true">*</span></span>
-            <textarea class="control" id="reject-reason" name="reason" maxlength="500" required autofocus rows="4" placeholder="说明需要申请人补充或修改的内容"></textarea>
-          </label>
-          <p class="form-error" id="reject-error" role="alert" hidden></p>
-          <div class="form-actions">
-            <button class="button button-secondary" id="cancel-reject" type="button">取消</button>
-            <button class="button button-danger" id="submit-reject" type="submit">确认驳回</button>
-          </div>
-        </form>
-      </dialog>` : ''}`;
+  if (!record || !canReview(record) || approvalsInFlight.has(id)) return;
 
-  document.querySelector('#refresh-request')?.addEventListener('click', refreshWorkbench);
-  const rejectButton = document.querySelector('#reject');
-  document.querySelector('#approve')?.addEventListener('click', async (event) => {
-    const button = event.currentTarget;
-    const currentRecord = records.find((item) => item.id === id);
-    if (!currentRecord || !canReview(currentRecord)) return;
-    button.disabled = true;
-    rejectButton.disabled = true;
-    button.textContent = '正在发放';
-    try {
-      let alreadyIssued = false;
-      if (serverMode) {
-        const response = await requestApi(`/requests/${id}/approve`, {});
-        const result = await response.json();
-        alreadyIssued = result.alreadyIssued;
-        replaceRecord(result.record);
-      } else {
-        replaceRecord({ ...currentRecord, status: 'issued', issuedAt: timeStamp(), approvedBy: currentUser });
-      }
-      showReviewOutcome(id, alreadyIssued ? '该申请已发放' : '授权已发放，申请人可以下载文件');
-    } catch (error) {
-      button.disabled = false;
-      rejectButton.disabled = false;
-      button.textContent = '批准授权';
-      if (error.status === 409) await refreshWorkbench();
-      showToast(serverMode ? error.message : '暂时无法保存发放结果，请重试');
+  const reviewer = currentUser;
+  approvalsInFlight.add(id);
+  button.disabled = true;
+  button.parentElement.querySelector('[data-reject]').disabled = true;
+  button.textContent = '正在发放';
+  let message;
+  let conflict = false;
+  try {
+    let alreadyIssued = false;
+    if (serverMode) {
+      const response = await requestApi(`/requests/${id}/approve`, {});
+      const result = await response.json();
+      alreadyIssued = result.alreadyIssued;
+      replaceRecord(result.record);
+    } else {
+      replaceRecord({ ...record, status: 'issued', issuedAt: timeStamp(), approvedBy: reviewer });
     }
-  });
-  if (rejectButton) connectRejection(id, rejectButton);
+    message = alreadyIssued ? '该申请已发放' : '授权已发放，申请人可以下载文件';
+  } catch (error) {
+    conflict = error.status === 409;
+    message = serverMode ? error.message : '暂时无法保存发放结果，请重试';
+  } finally {
+    approvalsInFlight.delete(id);
+  }
+  if (conflict && currentUser === reviewer) await refreshWorkbench();
+  if (currentUser === reviewer) showReviewOutcome(id, message);
 }
 
-function connectRejection(id, rejectButton) {
+function connectReviewActions() {
   const dialog = document.querySelector('#reject-dialog');
   const form = document.querySelector('#reject-form');
   const reasonInput = document.querySelector('#reject-reason');
   const errorText = document.querySelector('#reject-error');
   const cancel = document.querySelector('#cancel-reject');
   const submit = document.querySelector('#submit-reject');
+  let rejectionId = '';
 
-  rejectButton.addEventListener('click', () => dialog.showModal());
+  document.querySelector('#record-results').addEventListener('click', (event) => {
+    const approveButton = event.target.closest('[data-approve]');
+    if (approveButton) {
+      approveRecord(approveButton);
+      return;
+    }
+    const rejectButton = event.target.closest('[data-reject]');
+    if (!rejectButton) return;
+    const record = records.find((item) => item.id === rejectButton.dataset.reject);
+    if (!record || !canReview(record) || approvalsInFlight.has(record.id)) return;
+    rejectionId = record.id;
+    dialog.querySelector('#reject-target').textContent = record.device;
+    form.reset();
+    errorText.hidden = true;
+    dialog.showModal();
+  });
   cancel.addEventListener('click', () => dialog.close());
   dialog.addEventListener('cancel', (event) => { if (submit.disabled) event.preventDefault(); });
   reasonInput.addEventListener('input', () => { errorText.hidden = true; });
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
+    const id = rejectionId;
     const record = records.find((item) => item.id === id);
-    if (submit.disabled || !record || !canReview(record)) return;
+    if (submit.disabled) return;
+    if (!record || !canReview(record)) {
+      dialog.close();
+      refreshVisibleResults();
+      showToast('这张申请已处理，请查看最新状态。');
+      return;
+    }
     const rejectionReason = reasonInput.value.trim();
     if (!rejectionReason) {
       errorText.textContent = '请填写驳回理由。';
@@ -901,6 +987,7 @@ function connectRejection(id, rejectButton) {
       return;
     }
 
+    const reviewer = currentUser;
     submit.disabled = true;
     cancel.disabled = true;
     reasonInput.readOnly = true;
@@ -912,15 +999,17 @@ function connectRejection(id, rejectButton) {
         alreadyRejected = result.alreadyRejected;
         replaceRecord(result.record);
       } else {
-        replaceRecord({ ...record, status: 'rejected', rejectedAt: timeStamp(), rejectedBy: currentUser, rejectionReason });
+        replaceRecord({ ...record, status: 'rejected', rejectedAt: timeStamp(), rejectedBy: reviewer, rejectionReason });
       }
       dialog.close();
-      showReviewOutcome(id, alreadyRejected ? '该申请已驳回' : '申请已驳回');
+      if (currentUser === reviewer) showReviewOutcome(id, alreadyRejected ? '该申请已驳回' : '申请已驳回');
     } catch (error) {
       if (error.status === 409) {
         dialog.close();
-        await refreshWorkbench();
-        showToast(error.message);
+        if (currentUser === reviewer) {
+          await refreshWorkbench();
+          showToast(error.message);
+        }
       } else {
         errorText.textContent = serverMode ? error.message : '暂时无法保存驳回结果，请重试。';
         errorText.hidden = false;
@@ -934,12 +1023,9 @@ function connectRejection(id, rejectButton) {
 }
 
 function showReviewOutcome(id, message) {
-  const currentRoute = route();
-  if (currentRoute.page === 'request' && currentRoute.id === id) {
-    renderRequest(id);
-    const title = document.querySelector('#delivery-title');
-    title?.setAttribute('tabindex', '-1');
-    title?.focus();
+  if (document.querySelector('#record-results')) {
+    updateResults();
+    if (!focusRecord(id)) document.querySelector('#records-title').focus();
   }
   showToast(message);
 }
@@ -988,10 +1074,9 @@ function render() {
   }
   const { page, id } = route();
   drawNavigation(page);
-  if (page === 'apply') renderApply(id);
-  if (page === 'request') renderRequest(id);
-  if (page === 'home') renderHome();
-  if (page === 'warnings') renderWarnings();
+  if (page === 'apply') renderApply();
+  if (page === 'backup-approver') renderBackupSettings();
+  if (page === 'home') renderHome(id);
   if (page === 'messages') renderNotifications();
 }
 
@@ -1000,12 +1085,26 @@ document.querySelector('.skip-link').addEventListener('click', (event) => {
   main.focus();
 });
 
-main.addEventListener('click', (event) => {
-  const filter = event.target.closest('[data-filter]');
-  if (filter) {
-    statusFilter = filter.dataset.filter;
-    updateResults({ resetPage: true });
+document.addEventListener('click', (event) => {
+  const menu = navigation.querySelector('.module-menu[open]');
+  if (!menu) return;
+  const link = event.target.closest('a');
+  if (!menu.contains(event.target)) menu.open = false;
+  else if (link) {
+    menu.open = false;
+    menu.querySelector('summary').focus();
   }
+});
+
+navigation.addEventListener('keydown', (event) => {
+  const menu = navigation.querySelector('.module-menu[open]');
+  if (event.key !== 'Escape' || !menu) return;
+  event.preventDefault();
+  menu.open = false;
+  menu.querySelector('summary').focus();
+});
+
+main.addEventListener('click', (event) => {
   const download = event.target.closest('[data-download]');
   if (download) downloadFile(download.dataset.download);
   const notice = event.target.closest('[data-notification-id]');
@@ -1023,15 +1122,16 @@ role.addEventListener('change', () => {
   currentUser = role.value;
   resetRecordFilters();
   toast.hidden = true;
-  if (route().page === 'apply' && currentUser !== 'lin') go('home');
+  const { page } = route();
+  if ((page === 'apply' && currentUser !== 'lin') || (page === 'backup-approver' && currentUser !== PRIMARY_APPROVER)) go('home');
   else render();
 });
 
 window.addEventListener('hashchange', async () => {
+  window.scrollTo(0, 0);
   if (serverMode) await refreshWorkbench();
   else render();
-  window.scrollTo(0, 0);
-  main.focus({ preventScroll: true });
+  if (!main.contains(document.activeElement)) main.focus({ preventScroll: true });
 });
 
 if (serverMode) {
@@ -1042,6 +1142,7 @@ if (serverMode) {
     try {
       await requestApi('/logout', {});
       workbenchRequest++;
+      workbenchPending = false;
       notificationRequest++;
       currentUser = null;
       records = [];
@@ -1055,7 +1156,18 @@ if (serverMode) {
   });
   main.innerHTML = '<p class="panel-note">正在连接测试服务…</p>';
   refreshWorkbench();
-  window.setInterval(() => { if (currentUser) refreshNotifications(); }, 8000);
+  window.setInterval(() => {
+    if (!currentUser) return;
+    refreshNotifications();
+    refreshWorkbench({ quiet: true });
+  }, 5000);
 } else {
+  window.addEventListener('storage', (event) => {
+    if (event.key !== STATE_KEY || !storage) return;
+    records = loadRecords();
+    const dialog = document.querySelector('#reject-dialog[open]');
+    if (dialog) dialog.addEventListener('close', refreshVisibleResults, { once: true });
+    else refreshVisibleResults();
+  });
   render();
 }

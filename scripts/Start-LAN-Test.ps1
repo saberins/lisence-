@@ -51,14 +51,24 @@ if (!(Test-Path -LiteralPath $config)) {
     "APP_PORT=$webPort"
     "TEST_PASSWORD_LIN=$(New-TestSecret)"
     "TEST_PASSWORD_CHEN=$(New-TestSecret)"
+    "TEST_PASSWORD_XU=$(New-TestSecret)"
+    "TEST_PASSWORD_GU=$(New-TestSecret)"
   ) | Set-Content -LiteralPath $config -Encoding ASCII
 }
 
 $settings = ConvertFrom-StringData (Get-Content -LiteralPath $config -Raw)
+foreach ($passwordKey in @('TEST_PASSWORD_XU', 'TEST_PASSWORD_GU')) {
+  if (!$settings.ContainsKey($passwordKey)) {
+    $settings[$passwordKey] = New-TestSecret
+    @('', "$passwordKey=$($settings[$passwordKey])") | Add-Content -LiteralPath $config -Encoding ASCII
+  }
+}
 @(
   'License Workbench LAN test accounts'
   "Lin Xiao / Applicant: $($settings['TEST_PASSWORD_LIN'])"
   "Chen Yuan / Primary approver: $($settings['TEST_PASSWORD_CHEN'])"
+  "Xu Ting / Approver: $($settings['TEST_PASSWORD_XU'])"
+  "Gu Ning / Approver: $($settings['TEST_PASSWORD_GU'])"
 ) | Set-Content -LiteralPath $accounts -Encoding ASCII
 
 if (!(Test-Path -LiteralPath (Join-Path $data 'PG_VERSION'))) {

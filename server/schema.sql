@@ -8,7 +8,8 @@ CREATE TABLE IF NOT EXISTS license_requests (
   uuid varchar(100) NOT NULL,
   code text NOT NULL,
   primary_approver text NOT NULL,
-  products text[] NOT NULL CHECK (cardinality(products) > 0),
+  products text[] NOT NULL DEFAULT '{}',
+  term_type text CHECK (term_type IN ('fixed', 'hundred_years')),
   start_date date NOT NULL,
   start_time time NOT NULL,
   days integer,
@@ -23,7 +24,44 @@ CREATE TABLE IF NOT EXISTS license_requests (
   CHECK ((days IS NULL AND expiry_date IS NULL) OR (days IS NOT NULL AND days > 0 AND expiry_date IS NOT NULL AND expiry_date = start_date + (days - 1)))
 );
 
-ALTER TABLE license_requests ALTER COLUMN email DROP NOT NULL;
+ALTER TABLE license_requests
+  ALTER COLUMN email DROP NOT NULL,
+  DROP CONSTRAINT IF EXISTS license_requests_products_check,
+  ALTER COLUMN products SET DEFAULT '{}',
+  ADD COLUMN IF NOT EXISTS term_type text CHECK (term_type IN ('fixed', 'hundred_years')),
+  ADD COLUMN IF NOT EXISTS assigned_backup_approver text CHECK (assigned_backup_approver <> primary_approver),
+  ADD COLUMN IF NOT EXISTS assigned_backup_approvers text[] CHECK (
+    array_position(assigned_backup_approvers, primary_approver) IS NULL AND
+    array_position(assigned_backup_approvers, NULL) IS NULL
+  );
+
+UPDATE license_requests
+  SET assigned_backup_approvers = array_remove(ARRAY[assigned_backup_approver], NULL)
+  WHERE assigned_backup_approvers IS NULL;
+
+ALTER TABLE license_requests
+  ALTER COLUMN assigned_backup_approvers SET DEFAULT '{}',
+  ALTER COLUMN assigned_backup_approvers SET NOT NULL;
+
+CREATE TABLE IF NOT EXISTS license_backup_settings (
+  primary_approver text PRIMARY KEY,
+  backup_approver text CHECK (backup_approver <> primary_approver)
+);
+
+ALTER TABLE license_backup_settings
+  ADD COLUMN IF NOT EXISTS applies_to_new_requests boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS backup_approvers text[] CHECK (
+    array_position(backup_approvers, primary_approver) IS NULL AND
+    array_position(backup_approvers, NULL) IS NULL
+  );
+
+UPDATE license_backup_settings
+  SET backup_approvers = array_remove(ARRAY[backup_approver], NULL)
+  WHERE backup_approvers IS NULL;
+
+ALTER TABLE license_backup_settings
+  ALTER COLUMN backup_approvers SET DEFAULT '{}',
+  ALTER COLUMN backup_approvers SET NOT NULL;
 
 DO $migration$
 BEGIN

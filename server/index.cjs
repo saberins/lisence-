@@ -5,20 +5,21 @@ const { join, resolve } = require('node:path');
 const { createHash, randomBytes, randomUUID, timingSafeEqual } = require('node:crypto');
 const express = require('express');
 const { Pool } = require('pg');
-const { PRIMARY_APPROVER, PRODUCTS, today, applicationTerm, warningDate,
+const { USERS, PRIMARY_APPROVER, BACKUP_CANDIDATES, applicationTerm,
   makeCode, licenseText, licenseFileName } = require('../domain.js');
-const { buildNotificationCard, queueExpiryNotices } = require('./notifications.cjs');
+const { buildNotificationCard } = require('./notifications.cjs');
 
 const projectRoot = resolve(__dirname, '..');
 const address = process.env.APP_HOST || '127.0.0.1';
 const port = Number(process.env.APP_PORT || 8787);
 const sessionCookie = 'license_test_session';
 const sessionLifetime = 8 * 60 * 60 * 1000;
-const expiryCheckInterval = 30_000;
 const cookieOptions = { httpOnly: true, sameSite: 'strict', path: '/' };
 const accounts = new Map([
   ['lin', process.env.TEST_PASSWORD_LIN],
   [PRIMARY_APPROVER, process.env.TEST_PASSWORD_CHEN],
+  ['xu', process.env.TEST_PASSWORD_XU],
+  ['gu', process.env.TEST_PASSWORD_GU],
 ]);
 
 for (const [account, password] of accounts) {
@@ -31,7 +32,7 @@ pool.on('error', (error) => console.error('Database connection error:', error.me
 
 const requestFields = `
   id, applicant, COALESCE(email, '') AS email, device, processor, serial, uuid, code,
-  primary_approver AS primary, products,
+  primary_approver AS primary, assigned_backup_approvers AS backups, products, term_type AS term,
   to_char(start_date, 'YYYY-MM-DD') AS start, left(start_time::text, 5) AS time, days,
   COALESCE(to_char(expiry_date, 'YYYY-MM-DD'), '') AS expiry, note, status,
   COALESCE(replaces::text, '') AS replaces, COALESCE(approved_by, '') AS "approvedBy",
@@ -39,8 +40,10 @@ const requestFields = `
   COALESCE(to_char(issued_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD HH24:MI'), '') AS "issuedAt",
   COALESCE(rejected_by, '') AS "rejectedBy", COALESCE(rejection_reason, '') AS "rejectionReason",
   COALESCE(to_char(rejected_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD HH24:MI'), '') AS "rejectedAt"`;
-const readableBy = '($1 = $2 OR applicant = $1 OR primary_approver = $1)';
-const visibleNotice = "(n.kind <> 'review_requested' OR n.recipient = r.primary_approver)";
+const readableBy = '($1 = $2 OR $1 IN (applicant, primary_approver) OR $1 = ANY(assigned_backup_approvers))';
+const assignedReviewer = '($2 = primary_approver OR $2 = ANY(assigned_backup_approvers))';
+const visibleNotice = `((n.kind = 'issued' AND n.recipient = r.applicant) OR
+  (n.kind = 'review_requested' AND (n.recipient = r.primary_approver OR n.recipient = ANY(r.assigned_backup_approvers))))`;
 const requestIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 function digest(value) {
@@ -69,6 +72,11 @@ async function requireAccount(req, res, next) {
   next();
 }
 
+function requirePrimaryApprover(req, res, next) {
+  if (req.account !== PRIMARY_APPROVER) return res.status(403).json({ message: '只有主审批人可以添加审批人。' });
+  next();
+}
+
 function trimmed(body, field, max) {
   const value = typeof body[field] === 'string' ? body[field].trim() : '';
   return value.length <= max && !value.includes('\0') ? value : '';
@@ -76,7 +84,7 @@ function trimmed(body, field, max) {
 
 async function findAssignedRequest(id, account) {
   const result = await pool.query(`SELECT ${requestFields} FROM license_requests
-    WHERE id = $1 AND primary_approver = $2`, [id, account]);
+    WHERE id = $1 AND ${assignedReviewer}`, [id, account]);
   return result.rows[0];
 }
 
@@ -86,30 +94,21 @@ function parseRequest(body) {
   const serial = trimmed(body, 'serial', 100);
   const uuid = trimmed(body, 'uuid', 100);
   if (!device || !processor || !serial || !uuid) {
-    return { error: '请填写现场名称和三项设备标识。' };
+    return { error: '请填写现场和三项设备标识。' };
   }
 
-  const { primary, products, term } = body;
-  if (primary !== PRIMARY_APPROVER) {
-    return { error: '请选择名单中的授权人。' };
-  }
-  if (body.backupApprover != null && body.backupApprover !== '') {
+  if (body.backupApprovers != null || (body.backupApprover != null && body.backupApprover !== '')) {
     return { error: '审批流程已更新，请刷新页面后重新提交。' };
   }
-  if (!Array.isArray(products) || !products.length || !products.every((name) => PRODUCTS.includes(name))) {
-    return { error: '请至少选择一个可授权产品。' };
-  }
 
-  const duration = applicationTerm(term, body.days);
+  const duration = applicationTerm(body.term, body.days);
   if (!duration) return { error: '请选择有效的授权期限。固定天数须为正整数，并在系统支持的日期范围内。' };
 
-  const replaces = body.replaces || null;
-  if (replaces && (typeof replaces !== 'string' || !requestIdPattern.test(replaces))) {
-    return { error: '续期申请的原授权无效。' };
+  if (body.replaces) {
+    return { error: '请从「新建申请」提交。' };
   }
 
-  return { device, processor, serial, uuid, primary, products: [...new Set(products)],
-    ...duration, replaces, note: trimmed(body, 'note', 500) };
+  return { device, processor, serial, uuid, ...duration, note: trimmed(body, 'note', 500) };
 }
 
 const app = express();
@@ -160,15 +159,34 @@ app.get('/api/workbench', async (req, res) => {
   res.json({ user, records: result.rows });
 });
 
+app.route('/api/backup-approver').all(requireAccount, requirePrimaryApprover)
+  .get(async (req, res) => {
+    const result = await pool.query(`SELECT backup_approvers FROM license_backup_settings
+      WHERE primary_approver = $1 AND applies_to_new_requests`, [req.account]);
+    res.json({ backupApprovers: result.rows[0]?.backup_approvers ?? [],
+      candidates: BACKUP_CANDIDATES.map((id) => ({ id, name: USERS[id].name })) });
+  })
+  .post(async (req, res) => {
+    const { backupApprovers } = req.body || {};
+    if (!Array.isArray(backupApprovers) || backupApprovers.some((id) => !BACKUP_CANDIDATES.includes(id))) {
+      return res.status(400).json({ message: '请选择名单中的审批人，或选择无。' });
+    }
+    if (new Set(backupApprovers).size !== backupApprovers.length) {
+      return res.status(400).json({ message: '同一位审批人只能选择一次。' });
+    }
+    await pool.query(`INSERT INTO license_backup_settings (primary_approver, backup_approvers, applies_to_new_requests)
+      VALUES ($1, $2, true)
+      ON CONFLICT (primary_approver) DO UPDATE SET backup_approvers = EXCLUDED.backup_approvers,
+        applies_to_new_requests = true`, [req.account, backupApprovers]);
+    res.json({ backupApprovers });
+  });
+
 app.get('/api/notifications', requireAccount, async (req, res) => {
   const result = await pool.query(`SELECT n.id, n.kind, n.request_id AS "requestId",
       n.read_at IS NOT NULL AS read,
       to_char(n.created_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD HH24:MI') AS created,
-      r.applicant, r.device, r.code, r.products, r.status, r.days,
-      to_char(r.start_date, 'YYYY-MM-DD') AS start, left(r.start_time::text, 5) AS time,
-      COALESCE(to_char(r.expiry_date, 'YYYY-MM-DD'), '') AS expiry,
-      r.rejected_by AS "rejectedBy", r.rejection_reason AS "rejectionReason",
-      EXISTS (SELECT 1 FROM license_requests AS renewal WHERE renewal.replaces = r.id AND renewal.status = 'issued') AS renewed
+      to_char(r.created_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD HH24:MI') AS "requestCreated",
+      r.applicant, r.device, r.status
     FROM license_notifications AS n JOIN license_requests AS r ON r.id = n.request_id
     WHERE n.recipient = $1 AND ${visibleNotice} ORDER BY n.created_at DESC, n.id`, [req.account]);
   const origin = `${req.protocol}://${req.get('host')}`;
@@ -188,30 +206,20 @@ app.post('/api/requests', requireAccount, async (req, res) => {
   if (req.account !== 'lin') return res.status(403).json({ message: '当前测试账号没有申请权限。' });
   const input = parseRequest(req.body || {});
   if (input.error) return res.status(400).json({ message: input.error });
-  if (input.replaces) {
-    const previous = await pool.query(`SELECT to_char(expiry_date, 'YYYY-MM-DD') AS expiry
-      FROM license_requests AS original
-      WHERE id = $1 AND applicant = $2 AND status = 'issued'
-        AND NOT EXISTS (SELECT 1 FROM license_requests WHERE replaces = original.id AND status = 'issued')`,
-    [input.replaces, req.account]);
-    const expiry = previous.rows[0]?.expiry;
-    if (!expiry || today() < warningDate(expiry)) {
-      return res.status(403).json({ message: '该授权目前无法重新申请。' });
-    }
-  }
-
   const result = await pool.query(`WITH saved AS (INSERT INTO license_requests
-    (id, applicant, device, processor, serial, uuid, code, primary_approver,
-     products, start_date, start_time, days, expiry_date, note, replaces)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+    (id, applicant, device, processor, serial, uuid, code, primary_approver, assigned_backup_approvers,
+     term_type, start_date, start_time, days, expiry_date, note)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
+      COALESCE((SELECT backup_approvers FROM license_backup_settings WHERE primary_approver = $8 AND applies_to_new_requests), '{}'),
+      $9, $10, $11, $12, $13, $14)
     RETURNING *), queued AS (
       INSERT INTO license_notifications (request_id, recipient, kind)
-      SELECT id, primary_approver, 'review_requested' FROM saved
+      SELECT saved.id, recipient, 'review_requested' FROM saved
+      CROSS JOIN LATERAL unnest(ARRAY[saved.primary_approver] || saved.assigned_backup_approvers) AS reviewers(recipient)
       ON CONFLICT (request_id, recipient, kind) DO NOTHING
     ) SELECT ${requestFields} FROM saved`, [randomUUID(), req.account, input.device, input.processor,
-    input.serial, input.uuid, makeCode(input.processor, input.serial, input.uuid), input.primary,
-    input.products, input.start, input.time, input.days, input.expiry || null,
-    input.note, input.replaces]);
+    input.serial, input.uuid, makeCode(input.processor, input.serial, input.uuid), PRIMARY_APPROVER,
+    input.term, input.start, input.time, input.days, input.expiry, input.note]);
   res.status(201).json({ record: result.rows[0] });
 });
 
@@ -227,7 +235,7 @@ app.post('/api/requests/:id/approve', requireAccount, async (req, res) => {
   const file = Buffer.from(licenseText(record), 'utf8');
   const updated = await pool.query(`WITH issued AS (UPDATE license_requests
     SET status = 'issued', approved_by = $2, issued_at = now(), file_content = $3
-    WHERE id = $1 AND status = 'pending' AND primary_approver = $2
+    WHERE id = $1 AND status = 'pending' AND ${assignedReviewer}
     RETURNING *), queued AS (
       INSERT INTO license_notifications (request_id, recipient, kind)
       SELECT id, applicant, 'issued' FROM issued
@@ -247,14 +255,10 @@ app.post('/api/requests/:id/reject', requireAccount, async (req, res) => {
   const reason = trimmed(req.body || {}, 'reason', 500);
   if (!reason) return res.status(400).json({ message: '请填写驳回理由，最多 500 字。' });
 
-  const result = await pool.query(`WITH rejected AS (UPDATE license_requests
+  const result = await pool.query(`UPDATE license_requests
     SET status = 'rejected', rejected_by = $2, rejected_at = now(), rejection_reason = $3
-    WHERE id = $1 AND status = 'pending' AND primary_approver = $2
-    RETURNING *), queued AS (
-      INSERT INTO license_notifications (request_id, recipient, kind)
-      SELECT id, applicant, 'rejected' FROM rejected
-      ON CONFLICT (request_id, recipient, kind) DO NOTHING
-    ) SELECT ${requestFields} FROM rejected`, [id, req.account, reason]);
+    WHERE id = $1 AND status = 'pending' AND ${assignedReviewer}
+    RETURNING ${requestFields}`, [id, req.account, reason]);
   if (result.rowCount) return res.json({ record: result.rows[0], alreadyRejected: false });
 
   const record = await findAssignedRequest(id, req.account);
@@ -275,7 +279,7 @@ app.get('/api/requests/:id/file', requireAccount, async (req, res) => {
 });
 
 app.get('/', (req, res) => res.sendFile(join(projectRoot, 'index.html')));
-for (const filename of ['index.html', 'domain.js', 'app.js', 'styles.css']) {
+for (const filename of ['index.html', 'domain.js', 'app.js', 'styles.css', 'workbench-logo-transparent.png']) {
   app.get(`/${filename}`, (req, res) => res.sendFile(join(projectRoot, filename)));
 }
 
@@ -289,13 +293,8 @@ app.use((error, req, res, next) => {
 
 async function start() {
   await pool.query(await readFile(join(__dirname, 'schema.sql'), 'utf8'));
-  const checkExpiry = () => queueExpiryNotices(pool).catch((error) => console.error('Expiry reminder scan failed:', error.message));
-  await checkExpiry();
   const listener = app.listen(port, address, () => console.log(`License test server ready on ${address}:${port}`));
-  const expiryTimer = setInterval(checkExpiry, expiryCheckInterval);
-  expiryTimer.unref();
   listener.on('error', (error) => {
-    clearInterval(expiryTimer);
     console.error('Unable to start:', error.message);
     pool.end().finally(() => { process.exitCode = 1; });
   });

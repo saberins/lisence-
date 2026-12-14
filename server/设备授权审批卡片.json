@@ -1,0 +1,25 @@
+{
+  "schema": "2.0",
+  "config": { "update_multi": true },
+  "header": {
+    "template": "blue",
+    "title": { "tag": "plain_text", "content": "设备授权待审核" }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "申请人姓名　{{申请人姓名}}\n设备现场　{{设备现场}}\n申请时间　{{申请时间}}"
+        }
+      },
+      {
+        "tag": "button",
+        "text": { "tag": "plain_text", "content": "查看详情" },
+        "type": "primary",
+        "behaviors": [{ "type": "open_url", "default_url": "{{审批详情地址}}" }]
+      }
+    ]
+  }
+}
